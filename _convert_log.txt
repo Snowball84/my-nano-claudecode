@@ -1,0 +1,4 @@
+_s08_code.txt OK 23226
+_s08_readme_zh.txt OK 10538
+_s08_readme_en.txt OK 16813
+_s08_readme_ja.txt OK 12010

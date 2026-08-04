@@ -1,0 +1,260 @@
+1 #!/usr/bin/env python3
+2 """
+3 s17: Autonomous Agents — idle poll + auto-claim + WORK/IDLE lifecycle.
+4 
+5 Run:  python s17_autonomous_agents/code.py
+6 Need: pip install anthropic python-dotenv + .env with ANTHROPIC_API_KEY
+7 
+8 Changes from s16:
+9   - scan_unclaimed_tasks: find pending, unowned tasks with deps completed
+10   - idle_poll: 60s polling loop (inbox + task board), dispatches shutdown in IDLE
+11   - claim_task: owner check + return value verification
+12   - Teammate lifecycle: WORK → IDLE → SHUTDOWN
+13   - Teammate tools: + list_tasks, claim_task, complete_task (5→8)
+14   - consume_lead_inbox: unified inbox consumer for protocol + context injection
+15   - Identity re-injection after context compression
+16 
+17 ASCII lifecycle:
+18   WORK: inbox → LLM → tools → (tool_use? loop) → (done? → IDLE)
+19   IDLE: 5s poll → inbox? → WORK / unclaimed? → claim → WORK / 60s? → SHUTDOWN
+20 """
+21 
+22 import os, subprocess, json, time, random, threading
+23 from pathlib import Path
+24 from datetime import datetime
+25 from dataclasses import dataclass, asdict, field
+26 
+27 try:
+28     import readline
+29     readline.parse_and_bind('set bind-tty-special-chars off')
+30 except ImportError:
+31     pass
+32 
+33 from anthropic import Anthropic
+34 from dotenv import load_dotenv
+35 
+36 load_dotenv(override=True)
+37 if os.getenv("ANTHROPIC_BASE_URL"):
+38     os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
+39 
+40 WORKDIR = Path.cwd()
+41 client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL"))
+42 MODEL = os.environ["MODEL_ID"]
+43 
+44 # ── Task System (from s12) ──
+45 
+46 TASKS_DIR = WORKDIR / ".tasks"
+47 TASKS_DIR.mkdir(exist_ok=True)
+48 
+49 
+50 @dataclass
+51 class Task:
+52     id: str
+53     subject: str
+54     description: str
+55     status: str
+56     owner: str | None
+57     blockedBy: list[str]
+58 
+59 
+60 def _task_path(task_id: str) -> Path:
+61     return TASKS_DIR / f"{task_id}.json"
+62 
+63 
+64 def create_task(subject: str, description: str = "",
+65                 blockedBy: list[str] | None = None) -> Task:
+66     task = Task(
+67         id=f"task_{int(time.time())}_{random.randint(0, 9999):04d}",
+68         subject=subject, description=description,
+69         status="pending", owner=None,
+70         blockedBy=blockedBy or [],
+71     )
+72     save_task(task)
+73     return task
+74 
+75 
+76 def save_task(task: Task):
+77     _task_path(task.id).write_text(json.dumps(asdict(task), indent=2))
+78 
+79 
+80 def load_task(task_id: str) -> Task:
+81     return Task(**json.loads(_task_path(task_id).read_text()))
+82 
+83 
+84 def list_tasks() -> list[Task]:
+85     return [Task(**json.loads(p.read_text()))
+86             for p in sorted(TASKS_DIR.glob("task_*.json"))]
+87 
+88 
+89 def get_task(task_id: str) -> str:
+90     task = load_task(task_id)
+91     return json.dumps(asdict(task), indent=2)
+92 
+93 
+94 def can_start(task_id: str) -> bool:
+95     task = load_task(task_id)
+96     for dep_id in task.blockedBy:
+97         if not _task_path(dep_id).exists():
+98             return False
+99         if load_task(dep_id).status != "completed":
+100             return False
+101     return True
+102 
+103 
+104 def claim_task(task_id: str, owner: str = "agent") -> str:
+105     task = load_task(task_id)
+106     if task.status != "pending":
+107         return f"Task {task_id} is {task.status}, cannot claim"
+108     if task.owner:
+109         return f"Task {task_id} already owned by {task.owner}"
+110     if not can_start(task_id):
+111         deps = [d for d in task.blockedBy
+112                 if _task_path(d).exists() and load_task(d).status != "completed"]
+113         missing = [d for d in task.blockedBy if not _task_path(d).exists()]
+114         parts = []
+115         if deps: parts.append(f"blocked by: {deps}")
+116         if missing: parts.append(f"missing deps: {missing}")
+117         return "Cannot start — " + ", ".join(parts)
+118     task.owner = owner
+119     task.status = "in_progress"
+120     save_task(task)
+121     print(f"  \033[36m[claim] {task.subject} → in_progress\033[0m")
+122     return f"Claimed {task.id} ({task.subject})"
+123 
+124 
+125 def complete_task(task_id: str) -> str:
+126     task = load_task(task_id)
+127     if task.status != "in_progress":
+128         return f"Task {task_id} is {task.status}, cannot complete"
+129     task.status = "completed"
+130     save_task(task)
+131     unblocked = [t.subject for t in list_tasks()
+132                  if t.status == "pending" and t.blockedBy and can_start(t.id)]
+133     print(f"  \033[32m[complete] {task.subject} ?\033[0m")
+134     msg = f"Completed {task.id} ({task.subject})"
+135     if unblocked:
+136         msg += f"\nUnblocked: {', '.join(unblocked)}"
+137     return msg
+138 
+139 
+140 # ── Prompt Assembly (from s10) ──
+141 
+142 PROMPT_SECTIONS = {
+143     "identity": "You are a coding agent. Act, don't explain.",
+144     "tools": "Available tools: bash, read_file, write_file, "
+145              "create_task, list_tasks, get_task, claim_task, complete_task, "
+146              "spawn_teammate, send_message, check_inbox, "
+147              "request_shutdown, request_plan, review_plan.",
+148     "workspace": f"Working directory: {WORKDIR}",
+149     "memory": "Relevant memories are injected below when available.",
+150 }
+151 
+152 
+153 def assemble_system_prompt(context: dict) -> str:
+154     sections = [PROMPT_SECTIONS["identity"],
+155                 PROMPT_SECTIONS["tools"],
+156                 PROMPT_SECTIONS["workspace"]]
+157     if context.get("memories"):
+158         sections.append(f"Relevant memories:\n{context['memories']}")
+159     return "\n\n".join(sections)
+160 
+161 
+162 _last_context_hash, _last_prompt = None, None
+163 
+164 
+165 def get_system_prompt(context: dict) -> str:
+166     global _last_context_hash, _last_prompt
+167     h = json.dumps(context, sort_keys=True)
+168     if h == _last_context_hash and _last_prompt:
+169         return _last_prompt
+170     _last_context_hash, _last_prompt = h, assemble_system_prompt(context)
+171     return _last_prompt
+172 
+173 
+174 # ── Tools (from s15) ──
+175 
+176 def safe_path(p: str) -> Path:
+177     path = (WORKDIR / p).resolve()
+178     if not path.is_relative_to(WORKDIR):
+179         raise ValueError(f"Path escapes workspace: {p}")
+180     return path
+181 
+182 
+183 def run_bash(command: str) -> str:
+184     try:
+185         r = subprocess.run(command, shell=True, cwd=WORKDIR,
+186                            capture_output=True, timeout=120)
+187         # 获取原始字节流
+188         raw_out = (r.stdout or b"") + (r.stderr or b"")
+189 
+190         # 尝试解码：先试 utf-8，不行就用 gbk，还不行就忽略错误
+191         try:
+192             out = raw_out.decode("utf-8").strip()
+193         except UnicodeDecodeError:
+194             out = raw_out.decode("gbk", errors="replace").strip()
+195         return out[:50000] if out else "(no output)"
+196     except subprocess.TimeoutExpired:
+197         return "Error: Timeout (120s)"
+198 
+199 
+200 def run_read(path: str, limit: int | None = None) -> str:
+201     try:
+202         lines = safe_path(path).read_text().splitlines()
+203         if limit and limit < len(lines):
+204             lines = lines[:limit] + [f"... ({len(lines) - limit} more lines)"]
+205         return "\n".join(lines)
+206     except Exception as e:
+207         return f"Error: {e}"
+208 
+209 
+210 def run_write(path: str, content: str) -> str:
+211     try:
+212         fp = safe_path(path)
+213         fp.parent.mkdir(parents=True, exist_ok=True)
+214         fp.write_text(content)
+215         return f"Wrote {len(content)} bytes to {path}"
+216     except Exception as e:
+217         return f"Error: {e}"
+218 
+219 
+220 # ── MessageBus (from s15) ──
+221 
+222 MAILBOX_DIR = WORKDIR / ".mailboxes"
+223 MAILBOX_DIR.mkdir(exist_ok=True)
+224 
+225 
+226 class MessageBus:
+227     def send(self, from_agent: str, to_agent: str, content: str,
+228              msg_type: str = "message", metadata: dict = None):
+229         msg = {"from": from_agent, "to": to_agent,
+230                "content": content, "type": msg_type,
+231                "ts": time.time(), "metadata": metadata or {}}
+232         inbox = MAILBOX_DIR / f"{to_agent}.jsonl"
+233         with open(inbox, "a") as f:
+234             f.write(json.dumps(msg) + "\n")
+235         print(f"  \033[33m[bus] {from_agent} → {to_agent}: "
+236               f"({msg_type}) {content[:50]}\033[0m")
+237 
+238     def read_inbox(self, agent: str) -> list[dict]:
+239         inbox = MAILBOX_DIR / f"{agent}.jsonl"
+240         if not inbox.exists():
+241             return []
+242         msgs = [json.loads(line) for line in inbox.read_text().splitlines()
+243                 if line.strip()]
+244         inbox.unlink()
+245         return msgs
+246 
+247 
+248 BUS = MessageBus()
+249 active_teammates: dict[str, bool] = {}
+250 
+251 
+252 # ── Protocol State (from s16) ──
+253 
+254 @dataclass
+255 class ProtocolState:
+256     request_id: str
+257     type: str
+258     sender: str
+259     target: str
+260     status: str
