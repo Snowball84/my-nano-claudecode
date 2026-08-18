@@ -283,8 +283,15 @@ def safe_path(p: str, cwd: Path = None) -> Path:
 def run_bash(command: str, cwd: Path = None) -> str:
     try:
         r = subprocess.run(command, shell=True, cwd=cwd or WORKDIR,
-                           capture_output=True, text=True, timeout=120)
-        out = (r.stdout + r.stderr).strip()
+                           capture_output=True, timeout=120)
+        # 获取原始字节流
+        raw_out = (r.stdout or b"") + (r.stderr or b"")
+
+        # 尝试解码：先试 utf-8，不行就用 gbk，还不行就忽略错误
+        try:
+            out = raw_out.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            out = raw_out.decode("gbk", errors="replace").strip()
         return out[:50000] if out else "(no output)"
     except subprocess.TimeoutExpired:
         return "Error: Timeout (120s)"

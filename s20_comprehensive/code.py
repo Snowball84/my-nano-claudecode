@@ -381,8 +381,15 @@ def run_bash(command: str, cwd: Path = None,
     # run_in_background is consumed by the dispatcher; direct execution ignores it.
     try:
         r = subprocess.run(command, shell=True, cwd=cwd or WORKDIR,
-                           capture_output=True, text=True, timeout=120)
-        out = (r.stdout + r.stderr).strip()
+                           capture_output=True, timeout=120)
+        # 获取原始字节流
+        raw_out = (r.stdout or b"") + (r.stderr or b"")
+
+        # 尝试解码：先试 utf-8，不行就用 gbk，还不行就忽略错误
+        try:
+            out = raw_out.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            out = raw_out.decode("gbk", errors="replace").strip()
         return out[:50000] if out else "(no output)"
     except subprocess.TimeoutExpired:
         return "Error: Timeout (120s)"
@@ -562,7 +569,7 @@ def consume_lead_inbox(route_protocol=True) -> list[dict]:
 # ── Autonomous Agent ──
 
 IDLE_POLL_INTERVAL = 5
-IDLE_TIMEOUT = 60
+IDLE_TIMEOUT = 600
 
 
 def scan_unclaimed_tasks() -> list[dict]:
@@ -624,6 +631,7 @@ def spawn_teammate_thread(name: str, role: str, prompt: str) -> str:
     protocol_ctx = {"waiting_plan": None}
     system = (f"You are '{name}', a {role}. "
               f"Use tools to complete tasks. "
+              f"you MUST call complete_task when an in_progress task has been completed."
               f"If a task has a worktree, work in that directory.")
 
     def handle_inbox_message(name: str, msg: dict, messages: list):
